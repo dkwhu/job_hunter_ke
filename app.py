@@ -10,10 +10,8 @@ from pathlib import Path
 import streamlit as st
 
 from src.job_parsing import extract_keywords, summarize_job
-from src.ai_helpers import (
-    generate_interview_questions,
-    suggest_resume_bullets,
-)
+from src.job_intake import fetch_job_description
+from src.resume_match import evaluate_and_improve_resume
 from src.tracking_store import (
     load_applications,
     save_application,
@@ -101,17 +99,41 @@ def view_applications() -> None:
 
 
 def analyze_job_description() -> None:
-    """Provide a simple, heuristic analysis of a pasted job description."""
-    st.subheader("Analyze a job description")
-    job_text = st.text_area(
-        "Paste a job description",
-        height=250,
-        placeholder="Paste the job posting text here...",
+    """Analyze a job description fetched from a user-provided URL."""
+    st.subheader("Analyze a job description from URL")
+
+    url = st.text_input(
+        "Job posting URL",
+        placeholder="https://jobs.example.com/your-role",
     )
 
-    if st.button("Analyze job"):
+    col_fetch, col_manual = st.columns(2)
+    with col_fetch:
+        fetch_clicked = st.button("Fetch and analyze from URL")
+    with col_manual:
+        st.caption("Or paste / edit manually below after fetching.")
+
+    job_text = st.text_area(
+        "Job description (editable)",
+        height=280,
+        key="job_description_textarea",
+    )
+
+    if fetch_clicked:
+        if not url.strip():
+            st.warning("Please enter a job URL first.")
+        else:
+            try:
+                fetched = fetch_job_description(url)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not extract job description: {exc}")
+            else:
+                st.session_state["job_description_textarea"] = fetched
+                st.success("Job description fetched. You can edit it below if needed.")
+
+    if st.button("Analyze current job text"):
         if not job_text.strip():
-            st.warning("Please paste a job description first.")
+            st.warning("Please provide some job description text first.")
             return
 
         summary = summarize_job(job_text)
@@ -130,51 +152,120 @@ def analyze_job_description() -> None:
             st.write("No meaningful keywords detected.")
 
 
-def prepare_interview() -> None:
-    """Offer interview practice questions and talking-point suggestions."""
-    st.subheader("Interview preparation")
+def resume_match_page() -> None:
+    """Upload a resume and match it against a job description using an AI model."""
+    st.subheader("Resume match and edits")
     st.write(
-        "This section gives you simple, rule-based questions and resume bullet "
-        "ideas based on a job description and your background."
+        "Provide a job URL or description and upload your resume as plain text. "
+        "The app will estimate match percentage, list top advantages and "
+        "disadvantages, and suggest an edited version of your resume."
     )
 
-    col1, col2 = st.columns(2)
-    with col1:
-        job_text = st.text_area(
-            "Job description (or summary)",
-            height=220,
-            key="job_for_interview",
+    col_job, col_resume = st.columns(2)
+
+    with col_job:
+        job_url = st.text_input(
+            "Job URL (optional but recommended)",
+            placeholder="https://jobs.example.com/your-role",
+            key="match_job_url",
         )
-    with col2:
-        profile_text = st.text_area(
-            "Your background summary",
+        # Use a separate key for fetched content so we don't assign to the widget key.
+        if st.button("Fetch job from URL", key="fetch_job_for_match"):
+            if not job_url.strip():
+                st.warning("Please enter a job URL first.")
+            else:
+                try:
+                    fetched = fetch_job_description(job_url)
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Could not extract job description: {exc}")
+                else:
+                    st.session_state["match_job_fetched"] = fetched
+                    # Clear widget state so the text area re-inits with fetched content.
+                    if "match_job_text" in st.session_state:
+                        del st.session_state["match_job_text"]
+                    st.rerun()
+
+        # Show fetched text when present and widget not yet filled; otherwise show widget value.
+        job_default = (
+            st.session_state.get("match_job_text")
+            if "match_job_text" in st.session_state
+            else st.session_state.get("match_job_fetched", "")
+        )
+        job_text = st.text_area(
+            "Job description (editable)",
             height=220,
-            placeholder=(
-                "Short summary of your experience, skills, and projects.\n"
-                "Example: 2 years in data analysis using Python and R..."
-            ),
+            value=job_default,
+            key="match_job_text",
+            placeholder="Fetched job description or paste manually.",
         )
 
-    if st.button("Generate preparation prompts"):
+    with col_resume:
+        uploaded = st.file_uploader(
+            "Upload your resume (plain .txt for now)",
+            type=["txt"],
+        )
+        resume_text = ""
+        if uploaded is not None:
+            try:
+                resume_text = uploaded.read().decode("utf-8", errors="ignore")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not read resume file: {exc}")
+
+    if st.button("Evaluate match and improve resume"):
         if not job_text.strip():
-            st.warning("Please provide at least a job description or summary.")
+            st.warning("Please provide a job description (URL or text).")
+            return
+        if not resume_text.strip():
+            st.warning("Please upload a non-empty .txt resume file.")
             return
 
-        questions = generate_interview_questions(job_text)
-        bullets = suggest_resume_bullets(job_text, profile_text)
+        with st.spinner("Calling AI model to evaluate match..."):
+            try:
+                result = evaluate_and_improve_resume(job_text, resume_text)
+            except Exception as exc:  # noqa: BLE001
+                st.error(str(exc))
+                return
 
-        st.markdown("#### Practice interview questions")
-        for q in questions:
-            st.write(f"- {q}")
+        st.markdown("### Match result")
+        st.metric("Match percentage", f"{result.match_percentage}%")
 
-        st.markdown("#### Possible resume / talking-point ideas")
-        for b in bullets:
-            st.write(f"- {b}")
+        col_adv, col_dis = st.columns(2)
+        with col_adv:
+            st.markdown("#### Top advantages")
+            if result.advantages:
+                for a in result.advantages:
+                    st.write(f"- {a}")
+            else:
+                st.write("No strong advantages identified.")
 
-        st.caption(
-            "These are simple heuristic suggestions. "
-            "You can later plug in an AI model to improve them."
-        )
+        with col_dis:
+            st.markdown("#### Top disadvantages / gaps")
+            if result.disadvantages:
+                for d in result.disadvantages:
+                    st.write(f"- {d}")
+            else:
+                st.write("No clear disadvantages identified.")
+
+        st.markdown("---")
+        st.markdown("### Resume before and after (side by side)")
+
+        col_orig, col_new = st.columns(2)
+        with col_orig:
+            st.markdown("#### Original resume")
+            st.text_area(
+                label="",
+                value=resume_text,
+                height=400,
+                key="orig_resume_display",
+            )
+        with col_new:
+            st.markdown("#### AI-suggested resume (no fabricated experience)")
+            st.text_area(
+                label="",
+                value=result.improved_resume,
+                height=400,
+                key="new_resume_display",
+            )
 
 
 def main() -> None:
@@ -188,7 +279,7 @@ def main() -> None:
         [
             "Applications",
             "Job description analysis",
-            "Interview prep",
+            "Resume match and edits",
         ],
     )
 
@@ -210,7 +301,7 @@ def main() -> None:
     elif page == "Job description analysis":
         analyze_job_description()
     else:
-        prepare_interview()
+        resume_match_page()
 
 
 if __name__ == "__main__":
